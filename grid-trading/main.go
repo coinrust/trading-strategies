@@ -1,9 +1,12 @@
 package main
 
 import (
+	"fmt"
 	. "github.com/coinrust/crex"
 	"github.com/coinrust/crex/serve"
+	"github.com/coinrust/trading-strategies/assetfeed"
 	"log"
+	"os"
 	"time"
 )
 
@@ -53,6 +56,13 @@ type GridStrategy struct {
 	GridPointAmount float64 `opt:"grid_point_amount,1"` // 网格节点下单量 1
 	GridPointDis    float64 `opt:"grid_point_dis,20"`   // 网格节点间距 20
 	GridCovDis      float64 `opt:"grid_cov_dis,50"`     // 网格节点平仓价差 50
+
+	MoodPause bool   `opt:"mood_pause,false"`  // no new levels while talk is loud and grumpy
+	MoodCoin  string `opt:"mood_coin,bitcoin"` // AssetFeed coin slug
+
+	mood       interface{ Paused() bool } // nil when MoodPause is off
+	heldBack   bool                       // a level was skipped by the pause
+	resumeFrom float64                    // price when the pause lifted
 }
 
 func (s *GridStrategy) OnInit() error {
@@ -62,6 +72,17 @@ func (s *GridStrategy) OnInit() error {
 	log.Printf("GridPointAmount: %v", s.GridPointAmount)
 	log.Printf("GridPointDis: %v", s.GridPointDis)
 	log.Printf("GridCovDis: %v", s.GridCovDis)
+	if s.MoodPause {
+		key := os.Getenv("ASSETFEED_API_KEY")
+		if key == "" {
+			return fmt.Errorf("mood_pause needs the ASSETFEED_API_KEY environment variable")
+		}
+		if s.MoodCoin == "" {
+			s.MoodCoin = "bitcoin"
+		}
+		log.Printf("MoodPause: %v", s.MoodCoin)
+		s.mood = assetfeed.NewGate(assetfeed.NewClient(key), s.MoodCoin)
+	}
 	return nil
 }
 
@@ -75,11 +96,48 @@ func (s *GridStrategy) OnTick() error {
 	return nil
 }
 
+// ref is the price the next level is measured from: the last level, or the
+// price where a pause lifted if that is further along.
+func (s *GridStrategy) ref() float64 {
+	last := s.Grid[len(s.Grid)-1].Price
+	if s.resumeFrom != 0 && (s.resumeFrom-last)*s.Direction > 0 {
+		return s.resumeFrom
+	}
+	return last
+}
+
+// levelDue reports whether UpdateGrid should open a new level now.
+func (s *GridStrategy) levelDue(ask, bid float64) bool {
+	price := ask
+	if s.Direction == 1 {
+		price = bid
+	}
+	if len(s.Grid) == 0 {
+		s.resumeFrom = 0
+	} else if (price-s.Grid[len(s.Grid)-1].Price)*s.Direction <= s.GridCovDis {
+		s.heldBack, s.resumeFrom = false, 0
+		return false
+	} else if (price-s.ref())*s.Direction <= s.GridCovDis {
+		return false
+	}
+	if s.mood != nil && s.mood.Paused() {
+		s.heldBack = true
+		return false
+	}
+	if s.heldBack {
+		s.heldBack = false
+		if len(s.Grid) > 0 {
+			// Do not fill in the levels skipped during the pause.
+			s.resumeFrom = price
+			return false
+		}
+	}
+	return true
+}
+
 func (s *GridStrategy) UpdateGrid(ob *OrderBook) {
 	nowAskPrice, nowBidPrice := ob.AskPrice(), ob.BidPrice()
-	if len(s.Grid) == 0 ||
-		(s.Direction == 1 && nowBidPrice-s.Grid[len(s.Grid)-1].Price > s.GridCovDis) ||
-		(s.Direction == -1 && s.Grid[len(s.Grid)-1].Price-nowAskPrice > s.GridCovDis) {
+	if s.levelDue(nowAskPrice, nowBidPrice) {
 
 		nowPrice := nowAskPrice
 		if s.Direction == 1 {
@@ -88,8 +146,9 @@ func (s *GridStrategy) UpdateGrid(ob *OrderBook) {
 		price := nowPrice
 		coverPrice := nowPrice - s.Direction*s.GridCovDis
 		if len(s.Grid) > 0 {
-			price = s.Grid[len(s.Grid)-1].Price + s.GridPointDis*s.Direction
-			coverPrice = s.Grid[len(s.Grid)-1].Price + s.GridPointDis*s.Direction*s.GridCovDis
+			ref := s.ref()
+			price = ref + s.GridPointDis*s.Direction
+			coverPrice = ref + s.GridPointDis*s.Direction*s.GridCovDis
 		}
 
 		s.Grid = append(s.Grid, Level{
